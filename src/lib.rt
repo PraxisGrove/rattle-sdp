@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-sdp`: Pure-Rattle RFC 8866 Session Description Protocol (`SDP`) & RFC 8445 ICE Candidates.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Strict `SessionDescription` (`v=`, `o=`, `s=`, `c=`, `t=`, session `a=`, `m=` media sections) parser & serializer
+//! - RFC 8445 `IceCandidate` parser & formatter (`foundation component transport priority ip port typ ...`)
+//! - RFC 3264 Offer/Answer RTP codec intersection (`negotiate_codecs`) via `a=rtpmap`.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RtpMap {
+    pub payload_type: u8,
+    pub encoding: String,
+    pub clock_rate: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IceCandidate {
+    pub foundation: String,
+    pub component_id: u32,
+    pub transport: String,
+    pub priority: u32,
+    pub address: String,
+    pub port: u16,
+    pub cand_type: String,
+}
+
+impl IceCandidate {
+    pub fn parse(attr_value: &str) -> Option<IceCandidate> {
+        let val = attr_value.strip_prefix("candidate:").unwrap_or(attr_value);
+        let p: Vec<&str> = val.split_whitespace().collect();
+        if p.len() < 8 || p[6] != "typ" {
+            return None;
+        }
+        Some(IceCandidate {
+            foundation: String::from(p[0]),
+            component_id: p[1].parse().ok()?,
+            transport: p[2].to_ascii_uppercase(),
+            priority: p[3].parse().ok()?,
+            address: String::from(p[4]),
+            port: p[5].parse().ok()?,
+            cand_type: String::from(p[7]),
+        })
+    }
+
+    pub fn format(&self) -> String {
+        format!(
+            "candidate:{} {} {} {} {} {} typ {}",
+            self.foundation,
+            self.component_id,
+            self.transport,
+            self.priority,
+            self.address,
+            self.port,
+            self.cand_type
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaDescription {
+    pub media: String,
+    pub port: u16,
+    pub proto: String,
+    pub fmts: Vec<String>,
+    pub attributes: Vec<(String, Option<String>)>,
+}
+
+impl MediaDescription {
+    pub fn rtpmaps(&self) -> Vec<RtpMap> {
+        let mut out = Vec::new();
+        for (k, v) in &self.attributes {
+            if k == "rtpmap" {
+                if let Some(val) = v {
+                    if let Some((pt_s, rest)) = val.split_once(' ') {
+                        if let (Ok(pt), Some((enc, rate_part))) = (pt_s.parse::<u8>(), rest.split_once('/')) {
+                            let rate_s = rate_part.split('/').next().unwrap_or("");
+                            if let Ok(rate) = rate_s.parse::<u32>() {
+                                out.push(RtpMap {
+                                    payload_type: pt,
+                                    encoding: String::from(enc),
+                                    clock_rate: rate,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn ice_candidates(&self) -> Vec<IceCandidate> {
+        self.attributes
+            .iter()
+            .filter_map(|(k, v)| {
+                if k == "candidate" {
+                    IceCandidate::parse(v.as_deref()?)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
+/// RFC 8866 Session Description (`SDP`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionDescription {
+    pub version: u8,
+    pub origin: String,
+    pub session_name: String,
+    pub connection: Option<String>,
+    pub timing: String,
+    pub attributes: Vec<(String, Option<String>)>,
+    pub media: Vec<MediaDescription>,
+}
+
+impl SessionDescription {
+    pub fn parse(src: &str) -> Option<SessionDescription> {
+        let mut version = None;
+        let mut origin = None;
+        let mut session_name = None;
+        let mut connection = None;
+        let mut timing = String::from("0 0");
+        let mut attributes = Vec::new();
+        let mut media: Vec<MediaDescription> = Vec::new();
+
+        for raw in src.lines() {
+            let line = raw.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            if line.len() < 2 || line.as_bytes()[1] != b'=' {
+                return None;
+            }
+            let key = line.as_bytes()[0];
+            let val = &line[2..];
+            match key {
+                b'v' => version = Some(val.parse::<u8>().ok()?),
+                b'o' => origin = Some(String::from(val)),
+                b's' => session_name = Some(String::from(val)),
+                b'c' => {
+                    if media.is_empty() {
+                        connection = Some(String::from(val));
+                    }
+                }
+                b't' => timing = String::from(val),
+                b'm' => {
+                    let parts: Vec<&str> = val.split_whitespace().collect();
+                    if parts.len() < 4 {
+                        return None;
+                    }
+                    media.push(MediaDescription {
+                        media: String::from(parts[0]),
+                        port: parts[1].parse().ok()?,
+                        proto: String::from(parts[2]),
+                        fmts: parts[3..].iter().map(|s| String::from(*s)).collect(),
+                        attributes: Vec::new(),
+                    });
+                }
+                b'a' => {
+                    let pair = match val.split_once(':') {
+                        Some((ak, av)) => (String::from(ak), Some(String::from(av))),
+                        None => (String::from(val), None),
+                    };
+                    if let Some(last_m) = media.last_mut() {
+                        last_m.attributes.push(pair);
+                    } else {
+                        attributes.push(pair);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(SessionDescription {
+            version: version?,
+            origin: origin?,
+            session_name: session_name?,
+            connection,
+            timing,
+            attributes,
+            media,
+        })
+    }
+
+    pub fn serialize(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("v={}\r\n", self.version));
+        out.push_str(&format!("o={}\r\n", self.origin));
+        out.push_str(&format!("s={}\r\n", self.session_name));
+        if let Some(ref c) = self.connection {
+            out.push_str(&format!("c={}\r\n", c));
+        }
+        out.push_str(&format!("t={}\r\n", self.timing));
+        for (k, v) in &self.attributes {
+            match v {
+                Some(val) => out.push_str(&format!("a={}:{}\r\n", k, val)),
+                None => out.push_str(&format!("a={}\r\n", k)),
+            }
+        }
+        for m in &self.media {
+            out.push_str(&format!(
+                "m={} {} {} {}\r\n",
+                m.media,
+                m.port,
+                m.proto,
+                m.fmts.join(" ")
+            ));
+            for (k, v) in &m.attributes {
+                match v {
+                    Some(val) => out.push_str(&format!("a={}:{}\r\n", k, val)),
+                    None => out.push_str(&format!("a={}\r\n", k)),
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Computes common supported RTP codecs between an SDP offer and local answer capabilities.
+pub fn negotiate_codecs(offer: &MediaDescription, supported: &[(&str, u32)]) -> Vec<RtpMap> {
+    offer
+        .rtpmaps()
+        .into_iter()
+        .filter(|m| {
+            supported
+                .iter()
+                .any(|&(enc, rate)| m.encoding.eq_ignore_ascii_case(enc) && m.clock_rate == rate)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc8866_sdp_parse_serialize_ice_and_codec_negotiation() {
+        let sdp_txt = "\
+v=0\r\n\
+o=- 4611731400430051336 2 IN IP4 127.0.0.1\r\n\
+s=realtime-voice\r\n\
+c=IN IP4 198.51.100.1\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111 0\r\n\
+a=rtpmap:111 opus/48000/2\r\n\
+a=rtpmap:0 PCMU/8000\r\n\
+a=candidate:1 1 UDP 2122252543 198.51.100.1 54400 typ host\r\n\
+a=sendrecv\r\n";
+
+        let sdp = SessionDescription::parse(sdp_txt).unwrap();
+        assert_eq!(sdp.version, 0);
+        assert_eq!(sdp.media.len(), 1);
+        let codecs = negotiate_codecs(&sdp.media[0], &[("opus", 48000)]);
+        assert_eq!(codecs.len(), 1);
+        assert_eq!(codecs[0].payload_type, 111);
+
+        let cands = sdp.media[0].ice_candidates();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].port, 54400);
+        assert_eq!(cands[0].cand_type, "host");
+
+        let roundtrip = SessionDescription::parse(&sdp.serialize()).unwrap();
+        assert_eq!(roundtrip, sdp);
+    }
+}

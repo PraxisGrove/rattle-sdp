@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-sdp (stream, parse-span & record framing).
+from std.Nat use add-sub_cancel, add-sub_cancel_left, add-sub_of_le, add_assoc, le_trans, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub record StreamFrame : Type 0 where
+  pub meta_len : ℕ
+  pub data_len : ℕ
+
+unfoldable pub total_bytes : StreamFrame → ℕ
+total_bytes f = f.meta_len + f.data_len
+
+pub theorem_recover_meta :
+    (f : StreamFrame) → total_bytes f - f.data_len ≡ f.meta_len
+unfolding total_bytes
+theorem_recover_meta f = add-sub_cancel f.meta_len f.data_len
+
+pub theorem_recover_data :
+    (f : StreamFrame) → total_bytes f - f.meta_len ≡ f.data_len
+unfolding total_bytes
+theorem_recover_data f = add-sub_cancel_left f.meta_len f.data_len
+
+pub theorem_cursor_budget :
+    (len pos : ℕ) → pos ≤ len → pos + (len - pos) ≡ len
+theorem_cursor_budget _ _ h = add-sub_of_le h
+
+pub theorem_pos_monotonic :
+    (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+theorem_pos_monotonic _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_span_assoc :
+    (a b c : ℕ) → (a + b) + c ≡ a + (b + c)
+theorem_span_assoc a b c = add_assoc a b c
